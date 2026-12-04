@@ -1,5 +1,13 @@
 ﻿# MVP tasks and features and user stories
 
+## Consumer-Producer Problem
+
+A classic **synchronization** challenge where a producer thread generates data into a _shared, fixed-size buffer_ while a consumer thread removes it. The core problem is coordinating them so the producer **does not add to a full buffer**, the consumer **does not read from an empty one**, and both **do not corrupt shared data by accessing it simultaneously**.
+
+## Semaphore
+
+A **signaling variable** used to **_control access_** to shared resources across multiple concurrent threads. It uses an _integer counter_ with two _atomic operations_ (wait to decrement and block if zero, signal to increment and wake waiting threads) to enforce mutual exclusion and coordinate execution order.
+
 ### user stories
 
 - The user entered the website and tried the default **cosnumer-producer problem** animation & visuals.
