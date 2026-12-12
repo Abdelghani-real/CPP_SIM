@@ -1,0 +1,4 @@
+sqlmodel
+fastapi[standard]
+ollama
+pydantic
