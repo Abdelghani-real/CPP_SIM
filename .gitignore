@@ -1,2 +1,5 @@
 .venv
 database.db
+client/node_modules
+client/dist
+data/app.db
