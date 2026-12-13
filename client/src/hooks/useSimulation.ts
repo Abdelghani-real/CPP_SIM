@@ -80,6 +80,17 @@ export function useSimulation() {
             const payload = JSON.parse(event.data);
             if (payload?.type === "state_frame") {
               setFrame(payload as SimulationStateFrame);
+              if (
+                payload.producer_connector_label ||
+                payload.consumer_connector_label
+              ) {
+                setConnectorLabels({
+                  producerLabel:
+                    payload.producer_connector_label || "wait(empty)",
+                  consumerLabel:
+                    payload.consumer_connector_label || "signal(empty)",
+                });
+              }
             }
           } catch {
             // ignore malformed heartbeat
@@ -125,19 +136,19 @@ export function useSimulation() {
 
   const control = useCallback(
     async (action: "play" | "pause" | "step" | "reset") => {
-      if (wsConnected) {
+      if (backendConnected) {
         const ok = await sendBackendControl(action);
         if (ok) return;
       }
       engineRef.current.control(action);
       syncFromLocal();
     },
-    [wsConnected, syncFromLocal]
+    [backendConnected, syncFromLocal]
   );
 
   const loadPreset = useCallback(
     async (preset: PresetConfig) => {
-      if (wsConnected) {
+      if (backendConnected) {
         const ok = await sendBackendControl("load_preset", preset.id);
         if (ok) {
           showToast(`Loaded preset: ${preset.name}`, "info");
@@ -148,12 +159,12 @@ export function useSimulation() {
       syncFromLocal();
       showToast(`Loaded preset: ${preset.name}`, "info");
     },
-    [wsConnected, syncFromLocal, showToast]
+    [backendConnected, syncFromLocal, showToast]
   );
 
   const updateConfig = useCallback(
     async (patch: SimConfigPatch) => {
-      if (wsConnected) {
+      if (backendConnected) {
         const res = await sendBackendConfig(patch);
         if (res.ok) return true;
         if (!res.unreachable) {
@@ -169,12 +180,12 @@ export function useSimulation() {
       syncFromLocal();
       return true;
     },
-    [wsConnected, syncFromLocal, showToast]
+    [backendConnected, syncFromLocal, showToast]
   );
 
   const exportCase = useCallback(
     async (scenarioName: string, fileName?: string, description?: string) => {
-      if (wsConnected) {
+      if (backendConnected) {
         try {
           const res = await fetch("/api/sim/export", {
             method: "POST",
@@ -203,7 +214,7 @@ export function useSimulation() {
       triggerSnapshotDownload(snap);
       showToast(`Saved ${snap.metadata.file_name}`, "info");
     },
-    [wsConnected, showToast]
+    [backendConnected, showToast]
   );
 
   const importCase = useCallback(
@@ -212,7 +223,7 @@ export function useSimulation() {
         const text = await file.text();
         const snapshot = JSON.parse(text) as SnapshotV1;
 
-        if (wsConnected) {
+        if (backendConnected) {
           const res = await fetch("/api/sim/import", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
@@ -246,7 +257,7 @@ export function useSimulation() {
         return false;
       }
     },
-    [wsConnected, syncFromLocal, showToast]
+    [backendConnected, syncFromLocal, showToast]
   );
 
   const sendChatMessage = useCallback(
@@ -280,9 +291,27 @@ export function useSimulation() {
           setChatLoading(false);
           return;
         }
+        showToast(
+          res.error || "Local Ollama service is unavailable on port 11434.",
+          "error"
+        );
+        setChatMessages((prev) => [
+          ...prev,
+          {
+            id: `ai_err_${Date.now()}`,
+            role: "assistant",
+            content:
+              res.error ||
+              "Local Ollama service is unavailable. Make sure Ollama is running (`ollama serve`) with `qwen2.5:3b` pulled. Simulation controls continue working normally.",
+            timestamp: new Date().toISOString(),
+            model: "system",
+          },
+        ]);
+        setChatLoading(false);
+        return;
       }
 
-      // Deterministic local simulation tutor fallback
+      // Deterministic local simulation tutor fallback (standalone mode only)
       const aiMsg = runLocalTutorFallback(trimmed, engineRef.current);
       syncFromLocal();
       setChatMessages((prev) => [...prev, aiMsg]);

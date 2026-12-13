@@ -80,7 +80,7 @@ export async function sendBackendChat(
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ session_id: sessionId, message }),
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(180000),
     });
     if (res.ok) {
       const data = await res.json();

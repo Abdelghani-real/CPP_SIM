@@ -92,6 +92,8 @@ export interface SimulationStateFrame {
   global_speed: number;
   next_item_seq?: number;
   scenario_file_name?: string;
+  producer_connector_label?: string;
+  consumer_connector_label?: string;
   buffer: BufferState;
   semaphores: SemaphoresState;
   processes: ProcessInfo[];
