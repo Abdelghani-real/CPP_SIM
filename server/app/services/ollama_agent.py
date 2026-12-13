@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from typing import Any
 
@@ -96,6 +97,55 @@ OLLAMA_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+_WORD_NUMBERS: dict[str, int] = {
+    "a": 1,
+    "an": 1,
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+}
+
+OS_REFUSAL_MESSAGE = (
+    "I can only answer Operating Systems (OS II) and Producer-Consumer simulation questions."
+)
+
+_OS_KEYWORDS_RE = re.compile(
+    r"\b("
+    r"os|os2|os\s*ii|operating\s+systems?|concurrency|concurrent|synchroniz\w*|sync|"
+    r"producers?|consumers?|buffers?|bounded|slots?|semaphores?|mutex(?:es)?|locks?|unlock\w*|"
+    r"deadlocks?|livelocks?|starvation|race\s+conditions?|critical\s+sections?|mutual\s+exclusion|"
+    r"atomic\w*|spinlocks?|monitors?|condition\s+variables?|barriers?|schedul\w*|"
+    r"context\s+switch\w*|preempt\w*|round\s+robin|fcfs|sjf|priority\s+inversion|"
+    r"threads?|pthreads?|process(?:es)?|fork|exec|zombie|orphan|ipc|pipes?|shared\s+memory|"
+    r"message\s+passing|virtual\s+memory|paging|page\s+faults?|thrashing|tlb|mmu|swap|"
+    r"interrupts?|syscalls?|system\s+calls?|kernels?|cpu|memory|fifo|wait(?:ing)?|signal\w*|"
+    r"blocked|running|idle|step|pause|play|resume|reset|speed|preset|snapshot|"
+    r"banker|peterson|dekker|dining\s+philosophers|readers\s+writers|state|current\s+state|"
+    r"p\d+|c\d+|hi|hello|hey|help"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_OFF_TOPIC_RE = re.compile(
+    r"\b(equations?|algebra|calculus|solve\s+for\s+[a-z]|polynomial|quadratic|"
+    r"recipe|cook|bake|cake|weather|football|world\s+cup|movie|song|poem|joke)\b",
+    re.IGNORECASE,
+)
+
+
+def is_os_or_sim_query(message: str) -> bool:
+    """Return True if the prompt is about Operating Systems, concurrency, or this simulation."""
+    text = message.strip()
+    if not text:
+        return False
+    has_os_keyword = bool(_OS_KEYWORDS_RE.search(text))
+    if _OFF_TOPIC_RE.search(text) and not has_os_keyword:
+        return False
+    return has_os_keyword
+
 
 class _ControlArgs(BaseModel):
     action: str = Field(pattern="^(play|pause|step|reset)$")
@@ -104,8 +154,8 @@ class _ControlArgs(BaseModel):
 class _UpdateActorsArgs(BaseModel):
     producers_delta: int | None = None
     consumers_delta: int | None = None
-    producer_count: int | None = Field(default=None, ge=1, le=12)
-    consumer_count: int | None = Field(default=None, ge=1, le=12)
+    producer_count: int | None = None
+    consumer_count: int | None = None
 
 
 class _SetSpeedsArgs(BaseModel):
@@ -118,6 +168,171 @@ class _SetSpeedsArgs(BaseModel):
 
 class _BufferCapArgs(BaseModel):
     capacity: int = Field(ge=1, le=20)
+
+
+def _parse_qty(token: str) -> int:
+    lowered = token.strip().lower()
+    if lowered.isdigit():
+        return int(lowered)
+    return _WORD_NUMBERS.get(lowered, 1)
+
+
+def _extract_fallback_tool_calls(user_message: str) -> list[tuple[str, dict[str, Any]]]:
+    """Deterministically parse explicit simulation commands if the 3B model omits tool calls."""
+    lower = user_message.lower()
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    if re.search(r"\b(pause|stop)\b", lower):
+        calls.append(("control_simulation", {"action": "pause"}))
+    elif re.search(r"\b(play|resume|start)\b", lower):
+        calls.append(("control_simulation", {"action": "play"}))
+    elif re.search(r"\bstep\b", lower):
+        calls.append(("control_simulation", {"action": "step"}))
+    elif re.search(r"\breset\b", lower):
+        calls.append(("control_simulation", {"action": "reset"}))
+
+    actor_args: dict[str, Any] = {}
+    qty_pat = r"(?:(\d+|a|an|one|two|three|four|five|six)\s+)?"
+    if m := re.search(rf"\b(?:add|create|spawn)\s+{qty_pat}producers?\b", lower):
+        actor_args["producers_delta"] = _parse_qty(m.group(1) or "1")
+    elif m := re.search(rf"\b(?:remove|delete|drop)\s+{qty_pat}producers?\b", lower):
+        actor_args["producers_delta"] = -_parse_qty(m.group(1) or "1")
+
+    if m := re.search(rf"\b(?:add|create|spawn)\s+{qty_pat}consumers?\b", lower):
+        actor_args["consumers_delta"] = _parse_qty(m.group(1) or "1")
+    elif m := re.search(rf"\b(?:remove|delete|drop)\s+{qty_pat}consumers?\b", lower):
+        actor_args["consumers_delta"] = -_parse_qty(m.group(1) or "1")
+
+    if actor_args:
+        calls.append(("update_actors", actor_args))
+
+    speed_args: dict[str, Any] = {}
+    speed_match = re.search(r"(\d+(?:\.\d+)?)\s*x", lower)
+    explicit_speed = float(speed_match.group(1)) if speed_match else None
+    if re.search(r"slow\s*(?:down)?\s*producers?", lower):
+        speed_args["producer_speed"] = explicit_speed if explicit_speed is not None else 0.5
+    elif re.search(r"speed\s*up\s*producers?", lower):
+        speed_args["producer_speed"] = explicit_speed if explicit_speed is not None else 2.0
+
+    if re.search(r"slow\s*(?:down)?\s*consumers?", lower):
+        speed_args["consumer_speed"] = explicit_speed if explicit_speed is not None else 0.5
+    elif re.search(r"speed\s*up\s*consumers?", lower):
+        speed_args["consumer_speed"] = explicit_speed if explicit_speed is not None else 2.0
+
+    if speed_args:
+        calls.append(("set_speeds", speed_args))
+
+    if m := re.search(r"\bbuffer(?:\s+capacity|\s+size)?\s+(?:to\s+)?(\d+)\b", lower):
+        calls.append(("update_buffer_capacity", {"capacity": int(m.group(1))}))
+
+    return calls
+
+
+def _sanitize_tool_args(
+    tool_name: str,
+    raw_args: dict[str, Any],
+    user_message: str,
+) -> dict[str, Any]:
+    """Strip unrequested fields hallucinated by small 3B models."""
+    lower = user_message.lower()
+    if tool_name == "update_actors":
+        mentions_prod = "producer" in lower
+        mentions_cons = "consumer" in lower
+        cleaned = dict(raw_args)
+        if mentions_cons and not mentions_prod:
+            cleaned.pop("producers_delta", None)
+            cleaned.pop("producer_count", None)
+        if mentions_prod and not mentions_cons:
+            cleaned.pop("consumers_delta", None)
+            cleaned.pop("consumer_count", None)
+        if cleaned.get("producers_delta"):
+            cleaned.pop("producer_count", None)
+        if cleaned.get("consumers_delta"):
+            cleaned.pop("consumer_count", None)
+        return cleaned
+
+    if tool_name == "set_speeds":
+        cleaned = dict(raw_args)
+        if not cleaned.get("actor_id"):
+            cleaned.pop("actor_id", None)
+            cleaned.pop("actor_speed", None)
+        if "producer" in lower and "consumer" not in lower:
+            cleaned.pop("consumer_speed", None)
+            if "global" not in lower:
+                cleaned.pop("global_speed", None)
+        if "consumer" in lower and "producer" not in lower:
+            cleaned.pop("producer_speed", None)
+            if "global" not in lower:
+                cleaned.pop("global_speed", None)
+        return cleaned
+
+    return raw_args
+
+
+def _needs_explanation(user_message: str) -> bool:
+    lower = user_message.lower()
+    return "?" in lower or any(
+        kw in lower for kw in ("explain", "why", "what happens", "how", "describe", "summarize")
+    )
+
+
+def _format_deterministic_tool_reply(
+    tool_results: list[dict[str, Any]],
+    summary: dict[str, Any],
+) -> str:
+    """Build a zero-hallucination confirmation directly from executed tool results and RAM state."""
+    procs = summary.get("processes", [])
+    prods = [p for p in procs if p["role"] == "producer"]
+    conss = [p for p in procs if p["role"] == "consumer"]
+    sems = summary.get("semaphores", {})
+
+    parts: list[str] = []
+    for item in tool_results:
+        tool = item["tool"]
+        if item["status"] == "error":
+            parts.append(f"Could not run {tool}: {item['result'].get('error')}")
+        elif tool == "control_simulation":
+            parts.append(f"Simulation is now {summary['status']} (step #{summary['step_index']})")
+        elif tool == "update_actors":
+            parts.append(
+                f"Updated actors to {len(prods)} producer(s) and {len(conss)} consumer(s)"
+            )
+        elif tool == "set_speeds":
+            parts.append(
+                f"Updated speeds (global {summary['global_speed']}x; "
+                f"producers {prods[0]['speed']}x, consumers {conss[0]['speed']}x)"
+            )
+        elif tool == "update_buffer_capacity":
+            parts.append(f"Buffer occupancy is now {summary['buffer_occupancy']}")
+        elif tool == "get_simulation_state":
+            parts.append(f"Step #{summary['step_index']} ({summary['status']})")
+
+    summary_line = (
+        f"Live state: {len(prods)} producer(s), {len(conss)} consumer(s), "
+        f"buffer {summary['buffer_occupancy']}, "
+        f"semaphores mutex={sems.get('mutex')}, empty={sems.get('empty')}, full={sems.get('full')}."
+    )
+    return f"{'. '.join(parts)}. {summary_line}" if parts else summary_line
+
+
+def _format_state_text(summary: dict[str, Any]) -> str:
+    """Format live RAM state as clear plain English so 3B models read exact numbers."""
+    procs = summary.get("processes", [])
+    prods = [p for p in procs if p["role"] == "producer"]
+    conss = [p for p in procs if p["role"] == "consumer"]
+    sems = summary.get("semaphores", {})
+    occ, cap = str(summary.get("buffer_occupancy", "0/0")).split("/")
+    prod_list = ", ".join(f"{p['id']}({p['state']}, {p['speed']}x)" for p in prods)
+    cons_list = ", ".join(f"{c['id']}({c['state']}, {c['speed']}x)" for c in conss)
+    return (
+        f"- Status: {summary['status']} | Step: #{summary['step_index']} | Global Speed: {summary['global_speed']}x\n"
+        f"- Producers ({len(prods)}): {prod_list}\n"
+        f"- Consumers ({len(conss)}): {cons_list}\n"
+        f"- Buffer: {occ} of {cap} slots occupied (capacity = {cap}, head = {summary['out_ptr']}, tail = {summary['in_ptr']})\n"
+        f"- Semaphores: mutex={sems.get('mutex')} (holder={sems.get('mutex_holder')}), "
+        f"empty={sems.get('empty')} (wait_queue={sems.get('empty_wait_queue')}), "
+        f"full={sems.get('full')} (wait_queue={sems.get('full_wait_queue')})"
+    )
 
 
 class OllamaAgentService:
@@ -146,10 +361,14 @@ class OllamaAgentService:
     def _build_system_prompt(self, summary: dict[str, Any]) -> str:
         return (
             "You are the OS Tutor inside Producer-Consumer Lab (Operating Systems II). "
-            "Keep replies concise (1-3 sentences) and grounded in the live simulation state below. "
-            "Whenever the user asks to change playback, speeds, actors, or buffer size, "
-            "call the appropriate tool with only the changed fields.\n\n"
-            f"LIVE STATE: {json.dumps(summary, separators=(',', ':'))}"
+            "STRICT SCOPE RULE: You MUST ONLY answer questions related to Operating Systems "
+            "(processes, threads, concurrency, synchronization, semaphores, mutexes, deadlocks, "
+            "scheduling, memory management, IPC) or this Producer-Consumer simulation. "
+            f"If the user asks anything unrelated to Operating Systems, reply ONLY with: {OS_REFUSAL_MESSAGE!r} "
+            "Answer concisely (1-3 sentences) using ONLY the exact numbers in LIVE STATE below. "
+            "If the user asks to change actors, speeds, buffer size, or playback, "
+            "call the matching tool instead of replying with text.\n\n"
+            f"LIVE STATE:\n{_format_state_text(summary)}"
         )
 
     async def handle_chat(
@@ -161,17 +380,52 @@ class OllamaAgentService:
         ws_manager: ConnectionManager,
         persistence: PersistenceService,
     ) -> ChatResponse:
-        """Execute 1-or-2 pass Ollama chat with native tool calling and WebSocket broadcast."""
+        """Execute Ollama chat with live RAM context, validated tool calls, and WS broadcast."""
         started = time.perf_counter()
 
         async with engine_lock:
             initial_summary = engine.live_summary()
             initial_step = engine.step_index
 
-        recent_turns = persistence.get_recent_chat_turns(session_id, limit=6)
+        if not is_os_or_sim_query(user_message) and not _extract_fallback_tool_calls(user_message):
+            persistence.record_chat_turn(
+                session_id=session_id,
+                role="user",
+                content=user_message,
+                model_name="scope-guard",
+                sim_step_index=initial_step,
+            )
+            persistence.record_chat_turn(
+                session_id=session_id,
+                role="assistant",
+                content=OS_REFUSAL_MESSAGE,
+                model_name="scope-guard",
+                sim_step_index=initial_step,
+            )
+            async with engine_lock:
+                final_frame = engine.to_ws_frame()
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            return ChatResponse(
+                session_id=session_id,
+                reply=OS_REFUSAL_MESSAGE,
+                tool_calls_executed=[],
+                simulation_snapshot_summary={
+                    "step_index": initial_summary["step_index"],
+                    "status": initial_summary["status"],
+                    "buffer_occupancy": initial_summary["buffer_occupancy"],
+                    "semaphores": {
+                        "mutex": initial_summary["semaphores"]["mutex"],
+                        "empty": initial_summary["semaphores"]["empty"],
+                        "full": initial_summary["semaphores"]["full"],
+                    },
+                },
+                state_frame=final_frame,
+                model="os-tutor-guard",
+                latency_ms=elapsed_ms,
+            )
+
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._build_system_prompt(initial_summary)},
-            *recent_turns,
             {"role": "user", "content": user_message},
         ]
 
@@ -184,38 +438,70 @@ class OllamaAgentService:
             assistant_msg = first_data.get("message", {})
             raw_tool_calls = assistant_msg.get("tool_calls") or []
 
+            tool_calls_to_run: list[tuple[str, dict[str, Any]]] = []
+            for call in raw_tool_calls:
+                fn = call.get("function", {})
+                tool_name = fn.get("name", "")
+                raw_args = fn.get("arguments") or {}
+                if isinstance(raw_args, str):
+                    raw_args = json.loads(raw_args)
+                tool_calls_to_run.append(
+                    (tool_name, _sanitize_tool_args(tool_name, raw_args, user_message))
+                )
+
+            # Safety net: if the user issued an explicit simulation command and the 3B model
+            # skipped tool calling, run the deterministic parsed tool call(s).
+            if not tool_calls_to_run:
+                tool_calls_to_run = _extract_fallback_tool_calls(user_message)
+
             executed_records: list[ToolExecutionRecord] = []
-            if raw_tool_calls:
-                messages.append(assistant_msg)
-                frame_to_broadcast: dict[str, Any] | None = None
+            tool_results: list[dict[str, Any]] = []
+            frame_to_broadcast: dict[str, Any] | None = None
 
-                for call in raw_tool_calls:
-                    fn = call.get("function", {})
-                    tool_name = fn.get("name", "")
-                    raw_args = fn.get("arguments") or {}
-                    if isinstance(raw_args, str):
-                        raw_args = json.loads(raw_args)
-
+            if tool_calls_to_run:
+                for tool_name, clean_args in tool_calls_to_run:
                     result_payload, mutated, record = await self._execute_tool(
-                        tool_name, raw_args, engine, engine_lock
+                        tool_name, clean_args, engine, engine_lock
                     )
                     executed_records.append(record)
+                    tool_results.append(
+                        {"tool": tool_name, "status": record.status, "result": result_payload}
+                    )
                     if mutated:
                         async with engine_lock:
                             frame_to_broadcast = engine.to_ws_frame().model_dump(mode="json")
 
-                    messages.append(
-                        {
-                            "role": "tool",
-                            "content": json.dumps(result_payload),
-                        }
-                    )
-
                 if frame_to_broadcast is not None:
                     await ws_manager.broadcast(frame_to_broadcast)
 
-                second_data = await self._post_chat(client, model_name, messages, tools=None)
-                reply_text = (second_data.get("message", {}).get("content") or "").strip()
+                async with engine_lock:
+                    post_summary = engine.live_summary()
+
+                errors = [r["result"].get("error") for r in tool_results if r["status"] == "error"]
+                if errors or not _needs_explanation(user_message):
+                    reply_text = _format_deterministic_tool_reply(tool_results, post_summary)
+                else:
+                    synth_messages = [
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are reporting the result of an already-completed action and explaining it. "
+                                "Do NOT apply any delta again. Quote the EXACT numbers from FINAL STATE "
+                                "in 1-2 short sentences.\n\n"
+                                f"COMPLETED ACTIONS: {json.dumps(tool_results, separators=(',', ':'))}\n"
+                                f"FINAL STATE (ALREADY UPDATED):\n{_format_state_text(post_summary)}"
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"User asked: {user_message!r}. "
+                                "Explain the outcome using ONLY the exact counts in FINAL STATE."
+                            ),
+                        },
+                    ]
+                    second_data = await self._post_chat(client, model_name, synth_messages, tools=None)
+                    reply_text = (second_data.get("message", {}).get("content") or "").strip()
             else:
                 reply_text = (assistant_msg.get("content") or "").strip()
 
@@ -225,6 +511,7 @@ class OllamaAgentService:
             async with engine_lock:
                 final_summary = engine.live_summary()
                 final_step = engine.step_index
+                final_frame = engine.to_ws_frame()
 
             persistence.record_chat_turn(
                 session_id=session_id,
@@ -259,6 +546,7 @@ class OllamaAgentService:
                         "full": final_summary["semaphores"]["full"],
                     },
                 },
+                state_frame=final_frame,
                 model=model_name,
                 latency_ms=elapsed_ms,
             )
@@ -279,9 +567,9 @@ class OllamaAgentService:
             "stream": False,
             "keep_alive": "10m",
             "options": {
-                "temperature": 0.2,
+                "temperature": 0.1,
                 "num_ctx": 2048,
-                "num_predict": 160,
+                "num_predict": 140,
             },
         }
         if tools is not None:
@@ -346,15 +634,51 @@ class OllamaAgentService:
                     args = _UpdateActorsArgs.model_validate(raw_args)
                     cur_prod = sum(1 for p in engine.processes if p.role == ProcessRole.PRODUCER)
                     cur_cons = sum(1 for p in engine.processes if p.role == ProcessRole.CONSUMER)
+
+                    target_prod: int | None = None
                     if args.producers_delta is not None and args.producers_delta != 0:
-                        target_prod = max(1, min(12, cur_prod + args.producers_delta))
-                    else:
+                        raw_prod = cur_prod + args.producers_delta
+                        if raw_prod < 1 or raw_prod > 12:
+                            raise EngineError(
+                                422,
+                                "ACTOR_BOUNDS",
+                                f"Producer count must stay between 1 and 12 (currently {cur_prod}).",
+                            )
+                        target_prod = raw_prod
+                    elif args.producer_count is not None:
+                        if args.producer_count < 1 or args.producer_count > 12:
+                            raise EngineError(
+                                422,
+                                "ACTOR_BOUNDS",
+                                f"Producer count must stay between 1 and 12 (currently {cur_prod}).",
+                            )
                         target_prod = args.producer_count
 
+                    target_cons: int | None = None
                     if args.consumers_delta is not None and args.consumers_delta != 0:
-                        target_cons = max(1, min(12, cur_cons + args.consumers_delta))
-                    else:
+                        raw_cons = cur_cons + args.consumers_delta
+                        if raw_cons < 1 or raw_cons > 12:
+                            raise EngineError(
+                                422,
+                                "ACTOR_BOUNDS",
+                                f"Consumer count must stay between 1 and 12 (currently {cur_cons}).",
+                            )
+                        target_cons = raw_cons
+                    elif args.consumer_count is not None:
+                        if args.consumer_count < 1 or args.consumer_count > 12:
+                            raise EngineError(
+                                422,
+                                "ACTOR_BOUNDS",
+                                f"Consumer count must stay between 1 and 12 (currently {cur_cons}).",
+                            )
                         target_cons = args.consumer_count
+
+                    if target_prod is None and target_cons is None:
+                        raise EngineError(
+                            400,
+                            "NO_ACTOR_CHANGE",
+                            "No valid producer or consumer count change was provided.",
+                        )
 
                     engine.apply_config(
                         ConfigPatchRequest(
@@ -413,8 +737,9 @@ class OllamaAgentService:
 
                 raise EngineError(400, "UNKNOWN_TOOL", f"Unsupported tool '{tool_name}'.")
         except (EngineError, ValidationError, ValueError, TypeError) as exc:
+            err_msg = exc.message if isinstance(exc, EngineError) else str(exc)
             return (
-                {"ok": False, "error": str(exc)},
+                {"ok": False, "error": err_msg},
                 False,
                 ToolExecutionRecord(
                     tool=tool_name,

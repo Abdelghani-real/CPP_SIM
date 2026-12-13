@@ -74,8 +74,21 @@ export function OsTutorDrawer({
                 {msg.tool_calls && msg.tool_calls.length > 0 && (
                   <div className="tool-badges">
                     {msg.tool_calls.map((tc, idx) => (
-                      <span key={idx} className="tool-badge">
+                      <span
+                        key={idx}
+                        className="tool-badge"
+                        style={
+                          tc.status === "error"
+                            ? {
+                                background: "#fee2e2",
+                                borderColor: "#dc2626",
+                                color: "#991b1b",
+                              }
+                            : undefined
+                        }
+                      >
                         Tool: {tc.tool}
+                        {tc.status === "error" ? " (rejected)" : ""}
                       </span>
                     ))}
                   </div>

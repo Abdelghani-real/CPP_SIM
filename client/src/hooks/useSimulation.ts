@@ -59,11 +59,14 @@ export function useSimulation() {
     setConnectorLabels(engineRef.current.getConnectorLabels());
   }, []);
 
-  // Load presets and connect WebSocket only when FastAPI backend is reachable
+  // Load presets and connect WebSocket with exponential backoff reconnect
   useEffect(() => {
     let active = true;
+    let reconnectTimer: number | undefined;
+    let backoffMs = 500;
 
     const connectWs = () => {
+      if (!active) return;
       const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
       const wsUrl = `${protocol}//${window.location.host}/ws/sim`;
       try {
@@ -71,6 +74,7 @@ export function useSimulation() {
         wsRef.current = ws;
         ws.onopen = () => {
           if (!active) return;
+          backoffMs = 500;
           setWsConnected(true);
           setBackendConnected(true);
         };
@@ -99,6 +103,8 @@ export function useSimulation() {
         ws.onclose = () => {
           if (!active) return;
           setWsConnected(false);
+          reconnectTimer = window.setTimeout(connectWs, backoffMs);
+          backoffMs = Math.min(backoffMs * 2, 5000);
         };
         ws.onerror = () => {
           if (!active) return;
@@ -120,6 +126,9 @@ export function useSimulation() {
 
     return () => {
       active = false;
+      if (reconnectTimer !== undefined) {
+        window.clearTimeout(reconnectTimer);
+      }
       wsRef.current?.close();
     };
   }, []);
@@ -277,6 +286,15 @@ export function useSimulation() {
       if (backendConnected) {
         const res = await sendBackendChat(trimmed);
         if (res.ok && res.reply) {
+          if (res.state_frame) {
+            setFrame(res.state_frame);
+            setConnectorLabels({
+              producerLabel:
+                res.state_frame.producer_connector_label || "wait(empty)",
+              consumerLabel:
+                res.state_frame.consumer_connector_label || "signal(empty)",
+            });
+          }
           setChatMessages((prev) => [
             ...prev,
             {

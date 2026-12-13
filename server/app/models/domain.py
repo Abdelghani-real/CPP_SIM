@@ -317,5 +317,6 @@ class ChatResponse(BaseModel):
     reply: str
     tool_calls_executed: list[ToolExecutionRecord]
     simulation_snapshot_summary: dict[str, Any]
+    state_frame: SimulationStateFrame | None = None
     model: str
     latency_ms: int

@@ -71,6 +71,7 @@ export async function sendBackendChat(
   ok: boolean;
   reply?: string;
   tool_calls?: ToolCallRecord[];
+  state_frame?: SimulationStateFrame;
   model?: string;
   unreachable?: boolean;
   error?: string;
@@ -88,6 +89,7 @@ export async function sendBackendChat(
         ok: true,
         reply: data.reply,
         tool_calls: data.tool_calls_executed,
+        state_frame: data.state_frame,
         model: data.model,
       };
     }
@@ -101,11 +103,26 @@ export async function sendBackendChat(
   }
 }
 
+const OS_REFUSAL_MESSAGE =
+  "I can only answer Operating Systems (OS II) and Producer-Consumer simulation questions.";
+
+const OS_OR_SIM_RE =
+  /\b(os|os2|operating systems?|concurrency|concurrent|synchroniz\w*|producers?|consumers?|buffers?|bounded|slots?|semaphores?|mutex(?:es)?|locks?|deadlocks?|starvation|race conditions?|critical sections?|threads?|process(?:es)?|schedul\w*|virtual memory|paging|thrashing|interrupts?|syscalls?|kernels?|ipc|fifo|wait|signal|blocked|running|idle|step|pause|play|resume|reset|speed|preset|snapshot|state|explain|p\d+|c\d+|hi|hello|hey|help)\b/i;
+
 export function runLocalTutorFallback(
   prompt: string,
   engine: LocalSimulationEngine
 ): ChatMessage {
   const lower = prompt.toLowerCase();
+  if (!OS_OR_SIM_RE.test(lower)) {
+    return {
+      id: `msg_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`,
+      role: "assistant",
+      content: OS_REFUSAL_MESSAGE,
+      timestamp: new Date().toISOString(),
+      model: "os-tutor-guard",
+    };
+  }
   const toolCalls: ToolCallRecord[] = [];
   const actions: string[] = [];
 
